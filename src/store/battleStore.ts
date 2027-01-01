@@ -116,6 +116,12 @@ export const generateTrickyQuestions = (count: number = 30): MathQuestion[] => {
 };
 
 let battleChannel: any = null;
+let searchTimer: ReturnType<typeof setTimeout> | null = null;
+let searchAttempt = 0;
+const cancelPoll = () => {
+  if (searchTimer !== null) clearTimeout(searchTimer);
+  searchTimer = null;
+};
 
 export const useBattleStore = create<BattleStoreState>((set, get) => ({
   matchId: null,
@@ -146,32 +152,42 @@ export const useBattleStore = create<BattleStoreState>((set, get) => ({
   questionIds: [],
 
   startMatchmaking: async (userId: string, rating: number, gameMode = 'sprint') => {
+    cancelPoll();
+    const attempt = ++searchAttempt;
     set({ status: 'searching' });
     analytics.track('battle_started', { gameMode });
 
     try {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (attempt !== searchAttempt) return;
+      if (!session) throw new Error('No authenticated session');
+      userId = session.user.id;
       // Call the real edge function for matchmaking + question generation
       const { data, error } = await supabase.functions.invoke('find-match', {
         body: { userId, rating, gameMode, matchesPlayed: 15 },
       });
 
-      if (error) throw error;
+      if (attempt !== searchAttempt) return;
+      if (error) {
+        searchTimer = setTimeout(() => {
+          if (attempt === searchAttempt) get().startMatchmaking(userId, rating, gameMode);
+        }, 5000);
+        return;
+      }
 
       if (data?.status === 'matched') {
-        notifyMatchFound();
-
-        // Fetch generated questions from edge function
-        const { data: questionsData, error: qError } = await supabase.functions.invoke('generate-questions', {
-          body: { gameMode, count: 30, userRating: rating },
-        });
-
-        let freshQuestions = generateTrickyQuestions(30);
-        let questionIds: string[] = [];
-
-        if (!qError && questionsData?.questions) {
-          freshQuestions = questionsData.questions;
-          questionIds = questionsData.questionIds || [];
+        if (!Array.isArray(data.questions) || data.questions.length !== 60 ||
+            !Array.isArray(data.questionIds) || data.questionIds.length !== 60) {
+          searchTimer = setTimeout(() => {
+            if (attempt === searchAttempt) get().startMatchmaking(userId, rating, gameMode);
+          }, 5000);
+          return;
         }
+        notifyMatchFound();
+        const freshQuestions = data.questions as MathQuestion[];
+        const questionIds = data.questionIds as string[];
+        const startedAt = typeof data.startedAt === 'string' ? data.startedAt : new Date().toISOString();
+        const timeLeft = Math.max(1, Math.min(60, 60 - Math.floor((Date.now() - new Date(startedAt).getTime()) / 1000)));
 
         const userProfile = useUserStore.getState().profile;
         const userName = userProfile.name || 'Athlete';
@@ -181,8 +197,8 @@ export const useBattleStore = create<BattleStoreState>((set, get) => ({
           matchId: data.matchId,
           status: 'playing',
           currentQuestionIndex: 0,
-          questionStartedAt: new Date().toISOString(),
-          timeLeft: 60,
+          questionStartedAt: startedAt,
+          timeLeft,
           earnedXP: 0,
           opponentSolveTimer: 2,
           questions: freshQuestions,
@@ -195,13 +211,13 @@ export const useBattleStore = create<BattleStoreState>((set, get) => ({
       } else if (data?.status === 'queued') {
         // Wait for match - poll for match creation
         set({ status: 'searching' });
-        // In production, you'd listen to realtime for match creation
-        // For now, simulate finding a match after a delay
-        setTimeout(() => {
-          get().startMatchmaking(userId, rating, gameMode);
+        // Poll the same transactional allocator; it returns the existing match.
+        searchTimer = setTimeout(() => {
+          if (attempt === searchAttempt) get().startMatchmaking(userId, rating, gameMode);
         }, 5000);
       }
     } catch (e) {
+      if (attempt !== searchAttempt) return;
       console.warn('Matchmaking error:', e);
       // Fallback to local AI
       const freshQuestions = generateTrickyQuestions(30);
@@ -232,7 +248,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => ({
       .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'battle_state', filter: `match_id=eq.${matchId}` }, (payload: any) => {
         const stateData = payload.new;
         if (stateData) {
-          const isDone = stateData.timeLeft <= 0 || stateData.status === 'completed';
+          const isDone = stateData.status === 'cancelled' || stateData.status === 'completed';
           set({
             status: isDone ? 'complete' : 'playing',
           });
@@ -308,7 +324,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => ({
     let nextOpponentScore = currentOpp.score;
     let oppTimer = state.opponentSolveTimer - 1;
 
-    if (oppTimer <= 0) {
+    if (state.questionIds.length === 0 && oppTimer <= 0) {
       const isOppCorrect = Math.random() < 0.82;
       nextOpponentScore = isOppCorrect ? currentOpp.score + 1 : currentOpp.score;
       oppTimer = Math.floor(Math.random() * 2) + 2;
@@ -337,6 +353,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => ({
     if (state.status !== 'playing') return false;
 
     const currentQ = state.questions[state.currentQuestionIndex];
+    if (!currentQ) return false;
     const isCorrect = selectedAnswer === currentQ.answer;
 
     const addedXP = isCorrect ? 15 : 0;
@@ -347,7 +364,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => ({
     let nextIndex = state.currentQuestionIndex + 1;
     let currentQuestionsList = [...state.questions];
 
-    if (nextIndex >= currentQuestionsList.length - 2) {
+    if (state.questionIds.length === 0 && nextIndex >= currentQuestionsList.length - 2) {
       currentQuestionsList = [...currentQuestionsList, ...generateTrickyQuestions(20)];
     }
 
@@ -377,12 +394,15 @@ export const useBattleStore = create<BattleStoreState>((set, get) => ({
       currentQuestionIndex: nextIndex,
       questions: currentQuestionsList,
       earnedXP: newXP,
+      ...(state.questionIds.length > 0 && nextIndex >= currentQuestionsList.length ? {timeLeft: 1} : {}),
     });
 
     return isCorrect;
   },
 
   resetBattle: () => {
+    ++searchAttempt;
+    cancelPoll();
     if (battleChannel) battleChannel.unsubscribe();
 
     set({
