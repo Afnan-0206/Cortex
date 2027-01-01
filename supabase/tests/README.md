@@ -2,12 +2,12 @@
 
 These tests start a disposable local PostgreSQL instance with synthetic UUIDs and apply all checked-in migrations. They never read a Supabase key or use a remote database.
 
-Run from a scratch copy of the `supabase/` directory:
+Run from the repository root (dependencies are isolated in the test folder):
 
 ```sh
-npm init -y
-npm install --no-audit --no-fund embedded-postgres pg
-node supabase/tests/matchmaking.integration.mjs
+cd supabase/tests
+npm ci --ignore-scripts --no-audit --no-fund
+npm test
 ```
 
 The script creates and removes its own temporary database and listens only on loopback. Use `MATCH_TEST_PORT` to avoid port conflicts. It exercises simultaneous polls, queue-time decay, same-set retry, allocation failure and rollback, privilege restriction, and expiry.

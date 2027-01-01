@@ -14,6 +14,10 @@ const postgres = new EmbeddedPostgres({
   onLog:()=>{}, onError:console.error
 });
 const clients=[];
+const watchdog = setTimeout(() => {
+  console.error('PostgreSQL integration test exceeded 90 seconds');
+  process.exit(1);
+}, 90000);
 try {
   await postgres.initialise();
   await postgres.start();
@@ -76,4 +80,5 @@ try {
   await Promise.all(clients.map(c=>c.end()));
   try { await postgres.stop(); } catch {}
   await rm(directory,{recursive:true,force:true});
+  clearTimeout(watchdog);
 }

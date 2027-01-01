@@ -1,0 +1,39 @@
+name: Matchmaking transactions
+on:
+  pull_request:
+    paths:
+      - 'supabase/migrations/**'
+      - 'supabase/tests/**'
+      - 'supabase/functions/find-match/**'
+      - 'src/store/battleStore.ts'
+      - '.github/workflows/matchmaking.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'supabase/migrations/**'
+      - 'supabase/tests/**'
+      - 'supabase/functions/find-match/**'
+      - 'src/store/battleStore.ts'
+      - '.github/workflows/matchmaking.yml'
+permissions:
+  contents: read
+jobs:
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: supabase/tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: supabase/tests/package-lock.json
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Test all migrations on a disposable PostgreSQL instance
+        run: |
+          set -o pipefail
+          npm test | tee "$RUNNER_TEMP/matchmaking-result.log"
+          grep -q '^PASS: migrations, stable polling' "$RUNNER_TEMP/matchmaking-result.log"
